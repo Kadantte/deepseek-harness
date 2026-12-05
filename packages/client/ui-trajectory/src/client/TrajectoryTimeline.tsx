@@ -1,16 +1,18 @@
 /** Chrome-Network-style overview timeline for focusing the trajectory ledger. */
 
 import {
-  memo, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent,
+  memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent,
   type PointerEvent,
 } from 'react'
-import { Tooltip } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Tooltip } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { TrajectoryTurnModel } from './layout.ts'
+import type { TrajectoryTranslate } from './locales.ts'
 import type { AssistantMetricDetail, TrajectoryCellKind, TrajectoryCellProps } from './trajectory-record.ts'
 import {
   deriveTrajectoryTimeline,
   formatTimelineOffset,
   type TrajectoryTimelineMode,
+  type TrajectoryTimelineSpan,
   type TrajectoryTimeRange,
 } from './timeline.ts'
 import css from './TrajectoryTimeline.module.css'
@@ -81,15 +83,15 @@ function timelineRecordDetail(cell: TrajectoryCellProps): TimelineRecordDetail {
   }
 }
 
-function timelineKindLabel(kind: TrajectoryCellKind): string {
+function timelineKindLabel(kind: TrajectoryCellKind, t: TrajectoryTranslate): string {
   switch (kind) {
-    case 'system': return 'SYSTEM'
-    case 'user': return 'USER'
-    case 'context': return 'CONTEXT'
-    case 'compacted': return 'COMPACTED'
-    case 'message': return 'ASSISTANT'
-    case 'tool': return 'TOOL'
-    case 'subtool': return 'SUBTOOL'
+    case 'system': return t('kind.system')
+    case 'user': return t('kind.user')
+    case 'context': return t('kind.context')
+    case 'compacted': return t('kind.compacted')
+    case 'message': return t('kind.assistant')
+    case 'tool': return t('kind.tool')
+    case 'subtool': return t('kind.subtool')
   }
 }
 
@@ -105,30 +107,33 @@ function formatRecordedTime(timestamp: number): string {
 function timelineTooltipLabel(
   kind: TrajectoryCellKind,
   detail: TimelineRecordDetail | undefined,
+  t: TrajectoryTranslate,
 ): string {
-  const heading = timelineKindLabel(kind)
+  const heading = timelineKindLabel(kind, t)
   if (detail === undefined) return heading
   const duration = detail.durationMs === undefined
     ? null
-    : `Total ${formatTimelineOffset(detail.durationMs)}`
+    : t('timeline.total', { duration: formatTimelineOffset(detail.durationMs, t) })
   const range = detail.startedAt === undefined
     ? null
     : detail.durationMs === undefined
-      ? `Started ${formatRecordedTime(detail.startedAt)}`
+      ? t('timeline.started', { time: formatRecordedTime(detail.startedAt) })
       : `${formatRecordedTime(detail.startedAt)} → ${formatRecordedTime(
         detail.startedAt + detail.durationMs,
       )}`
   const segments = detail.ttftMs === undefined || detail.decodingMs === undefined
     ? null
-    : `TTFT ${formatTimelineOffset(detail.ttftMs)} · Decoding ${formatTimelineOffset(
-      detail.decodingMs,
-    )}`
+    : t('timeline.ttftDecoding', {
+      ttft: formatTimelineOffset(detail.ttftMs, t),
+      decoding: formatTimelineOffset(detail.decodingMs, t),
+    })
   const timing = [duration, segments].filter(value => value !== null).join(' · ')
   return [heading, range, timing].filter(value => value !== null && value !== '').join('\n')
 }
 
 /** Props for the fixed full-domain overview above the trajectory ledger. */
 export interface TrajectoryTimelineProps {
+  t: TrajectoryTranslate
   turns: readonly TrajectoryTurnModel[]
   mode: TrajectoryTimelineMode
   range: TrajectoryTimeRange | null
@@ -185,12 +190,12 @@ function rangeFraction(
   }
 }
 
-function LaneLabels() {
+function LaneLabels({ t }: { t: TrajectoryTranslate }) {
   return (
     <div className={css.labels} aria-hidden="true">
-      <span>Input</span>
-      <span>Model</span>
-      <span>Tools</span>
+      <span>{t('column.input')}</span>
+      <span>{t('column.model')}</span>
+      <span>{t('column.tools')}</span>
     </div>
   )
 }
@@ -199,14 +204,16 @@ function EarlierHistoryBoundary({
   loading,
   onHover,
   onLoad,
+  t,
 }: {
   loading: boolean
   onHover: () => void
   onLoad: (() => void) | undefined
+  t: TrajectoryTranslate
 }) {
   return (
     <Tooltip
-      label={loading ? 'Loading earlier history…' : 'Click to load earlier history'}
+      label={loading ? t('history.loadingEarlier') : t('history.clickToLoadEarlier')}
       side="right"
       delayMs={TIMELINE_TOOLTIP_DELAY_MS}
     >
@@ -215,7 +222,7 @@ function EarlierHistoryBoundary({
         className={css.earlierHistory}
         data-earlier-history
         data-loading={loading || undefined}
-        aria-label={loading ? 'Loading earlier history' : 'Load earlier history'}
+        aria-label={loading ? t('history.loadingEarlierAria') : t('history.loadEarlier')}
         aria-disabled={loading || onLoad === undefined}
         onClick={onLoad}
         onPointerEnter={(event) => {
@@ -231,8 +238,43 @@ function EarlierHistoryBoundary({
   )
 }
 
+/** One projected ledger span, whose tooltip text is built only while the bubble is shown. */
+function TimelineSpanBar({ span, detail, t, style, timing, equalDuration, current, hovered, searchMatch, selected }: {
+  readonly span: TrajectoryTimelineSpan
+  readonly detail: TimelineRecordDetail | undefined
+  readonly t: TrajectoryTranslate
+  readonly style: CSSProperties
+  readonly timing: number | null
+  readonly equalDuration: true | undefined
+  readonly current: true | undefined
+  readonly hovered: true | undefined
+  readonly searchMatch: 'true' | 'false' | undefined
+  readonly selected: 'true' | 'false' | undefined
+}) {
+  const label = useCallback((): string => timelineTooltipLabel(span.kind, detail, t), [detail, span.kind, t])
+  return (
+    <Tooltip label={label} side="bottom" delayMs={TIMELINE_TOOLTIP_DELAY_MS}>
+      <span
+        aria-hidden="true"
+        className={css.span}
+        data-timeline-span={span.kind}
+        data-timeline-record-index={span.index}
+        data-assistant-timing={timing === null ? undefined : 'true'}
+        data-error={span.isError || undefined}
+        data-equal-duration={equalDuration}
+        data-current={current}
+        data-hovered={hovered}
+        data-search-match={searchMatch}
+        data-selected={selected}
+        style={style}
+      />
+    </Tooltip>
+  )
+}
+
 /** Overview renderer with drag ranges, click-sized focus, and Escape reset. */
 export const TrajectoryTimeline = memo(function TrajectoryTimeline({
+  t,
   turns,
   mode,
   range,
@@ -324,12 +366,11 @@ export const TrajectoryTimeline = memo(function TrajectoryTimeline({
   const showsEarlierBoundary = hasEarlierRecords
     && model !== null
     && domainStart === model.start
-  const loadEarlier = onLoadEarlier === undefined || loadingEarlier
-    ? undefined
-    : () => {
-      setLoadingEarlier(true)
-      void onLoadEarlier().finally(() => { setLoadingEarlier(false) })
-    }
+  const startLoadEarlier = useCallback((): void => {
+    setLoadingEarlier(true)
+    void onLoadEarlier?.().finally(() => { setLoadingEarlier(false) })
+  }, [onLoadEarlier])
+  const loadEarlier = onLoadEarlier === undefined || loadingEarlier ? undefined : startLoadEarlier
   const projectedDomainStyle = model === null
     ? undefined
     : {
@@ -378,18 +419,21 @@ export const TrajectoryTimeline = memo(function TrajectoryTimeline({
     return () => { root.removeEventListener('wheel', onWheel) }
   }, [domainDuration, domainStart, fullDuration, mode, model])
 
+  const handleBoundaryHover = useCallback(() => { setHover(null) }, [])
+
   if (model === null) {
     return (
-      <section ref={rootRef} className={css.root} aria-label="Trajectory timeline">
+      <section ref={rootRef} className={css.root} aria-label={t('timeline.aria')}>
         <div className={css.plot}>
-          <LaneLabels />
+          <LaneLabels t={t} />
           <div className={css.track}>
-            <span className={css.empty}>No timing data</span>
+            <span className={css.empty}>{t('timeline.noTimingData')}</span>
             {hasEarlierRecords && (
               <EarlierHistoryBoundary
                 loading={loadingEarlier}
-                onHover={() => { setHover(null) }}
+                onHover={handleBoundaryHover}
                 onLoad={loadEarlier}
+                t={t}
               />
             )}
           </div>
@@ -409,8 +453,7 @@ export const TrajectoryTimeline = memo(function TrajectoryTimeline({
   }
 
   const recordIndexAt = (event: PointerEvent<HTMLDivElement>): number | null => {
-    const target = event.target instanceof HTMLElement ? event.target : null
-    const value = target?.closest<HTMLElement>('[data-timeline-record-index]')
+    const value = (event.target as Partial<Element>).closest?.<HTMLElement>('[data-timeline-record-index]')
       ?.dataset.timelineRecordIndex
     if (value === undefined) return null
     const index = Number(value)
@@ -575,14 +618,14 @@ export const TrajectoryTimeline = memo(function TrajectoryTimeline({
   }
 
   return (
-    <section ref={rootRef} className={css.root} aria-label="Trajectory timeline">
+    <section ref={rootRef} className={css.root} aria-label={t('timeline.aria')}>
       <div className={css.plot}>
-        <LaneLabels />
+        <LaneLabels t={t} />
         <div
           ref={trackRef}
           className={css.track}
           data-panning={panning || undefined}
-          aria-label="Timeline overview; drag horizontally to focus events"
+          aria-label={t('timeline.overviewAria')}
           tabIndex={0}
           onKeyDown={onKeyDown}
           onPointerDown={onPointerDown}
@@ -603,8 +646,9 @@ export const TrajectoryTimeline = memo(function TrajectoryTimeline({
           {showsEarlierBoundary && (
             <EarlierHistoryBoundary
               loading={loadingEarlier}
-              onHover={() => { setHover(null) }}
+              onHover={handleBoundaryHover}
               onLoad={loadEarlier}
+              t={t}
             />
           )}
           {hover !== null && hover.recordIndex === null && draft === null && (
@@ -685,41 +729,33 @@ export const TrajectoryTimeline = memo(function TrajectoryTimeline({
                   ? null
                   : ttftMs / (ttftMs + decodingMs)
                 return (
-                  <Tooltip
+                  <TimelineSpanBar
                     key={span.index}
-                    label={() => timelineTooltipLabel(span.kind, detail)}
-                    side="bottom"
-                    delayMs={TIMELINE_TOOLTIP_DELAY_MS}
-                  >
-                    <span
-                      aria-hidden="true"
-                      className={css.span}
-                      data-timeline-span={span.kind}
-                      data-timeline-record-index={span.index}
-                      data-assistant-timing={ttftFraction === null ? undefined : 'true'}
-                      data-error={span.isError || undefined}
-                      data-equal-duration={mode === 'time' || undefined}
-                      data-current={span.index === selectedIndex || undefined}
-                      data-hovered={hover?.recordIndex === span.index || undefined}
-                      data-search-match={searchMatchIndexes === null
-                        ? undefined
-                        : searchMatchIndexes.has(span.index) ? 'true' : 'false'}
-                      data-selected={activeRange === null
-                        ? undefined
-                        : span.start <= activeRange.end && span.end >= activeRange.start
-                          ? 'true'
-                          : 'false'}
-                      style={{
-                        '--trajectory-span-left': `${left * 100}%`,
-                        '--trajectory-span-width': `${widthPercent}%`,
-                        '--trajectory-span-gap': `min(${widthPercent * 0.08}%, 1px)`,
-                        '--trajectory-span-lane': span.lane,
-                        ...(ttftFraction === null
-                          ? {}
-                          : { '--trajectory-assistant-ttft': `${ttftFraction * 100}%` }),
-                      } as CSSProperties}
-                    />
-                  </Tooltip>
+                    span={span}
+                    detail={detail}
+                    t={t}
+                    style={{
+                      '--trajectory-span-left': `${left * 100}%`,
+                      '--trajectory-span-width': `${widthPercent}%`,
+                      '--trajectory-span-gap': `min(${widthPercent * 0.08}%, 1px)`,
+                      '--trajectory-span-lane': span.lane,
+                      ...(ttftFraction === null
+                        ? {}
+                        : { '--trajectory-assistant-ttft': `${ttftFraction * 100}%` }),
+                    } as CSSProperties}
+                    timing={ttftFraction}
+                    equalDuration={mode === 'time' || undefined}
+                    current={span.index === selectedIndex || undefined}
+                    hovered={hover?.recordIndex === span.index || undefined}
+                    searchMatch={searchMatchIndexes === null
+                      ? undefined
+                      : searchMatchIndexes.has(span.index) ? 'true' : 'false'}
+                    selected={activeRange === null
+                      ? undefined
+                      : span.start <= activeRange.end && span.end >= activeRange.start
+                        ? 'true'
+                        : 'false'}
+                  />
                 )
               })}
           </div>

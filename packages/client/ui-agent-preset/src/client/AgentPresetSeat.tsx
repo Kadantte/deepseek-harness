@@ -12,26 +12,35 @@
  * Picking stages; the choice reaches a session when one becomes current.
  */
 
-import { useEffect, useState } from 'react'
-import type { SnapshotStore } from '@deepseek-ai/dsh-client-runtime/client'
-import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
-import { IconAgentPresetOutline16, IconChevronDownOutline14, Menu } from '@deepseek-ai/dsh-client-ui-primitives'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type { ObservableSnapshot, SnapshotStore } from '@deepseek-ai/dsh-client-store'
+import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
+import {
+  IconAgentPresetOutlineRegular, IconChevronDownOutlineRegular, IconWarningOutlineRegular, Menu, Toast,
+} from '@deepseek-ai/dsh-client-ui-primitives/client'
 // Type-only: pulls the ui-conversation SlotMap merge (the hero seat).
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
+// Type-only: the `useMediaQuery` standard prop merge.
+import type {} from '@deepseek-ai/dsh-client-ui-responsive/client'
 import type { AgentPresetSeatState } from './seat-store.ts'
 import { presetDisplayText } from './locales.ts'
+import { requiresCodingTools } from './settings-store.ts'
 import css from './AgentPresetSeat.module.css'
 
 /** Registration-side business face for the hero chip. */
 export interface AgentPresetSeatInjected {
   hooks: {
+    /** Shared Developer tools preference; off hides the PTC and Minimal menu choices. */
+    developerTools: ObservableSnapshot<boolean>
     /** Seat snapshot bound by the renderer as useAgentPresetSeat. */
     agentPresetSeat: SnapshotStore<AgentPresetSeatState>
   }
   /** Read the roster when the chip first renders. */
   load: () => Promise<void>
-  /** Stage one preset for the next session. */
-  select: (id: string) => Promise<void>
+  /** Stage one preset for the next session; resolves to a refusal, or undefined. */
+  select: (id: string) => Promise<string | undefined>
+  /** Acknowledge the refusal whose Toast finished. */
+  dismissRefusal: (error: AgentPresetSeatState['error']) => void
   /** Clear the one-shot introduce cue once the chip has played it. */
   introduced: () => void
 }
@@ -46,6 +55,9 @@ const INTRO_TEXT_DELAY_MS = 150
 const INTRO_CHAR_STAGGER_MS = 40
 const INTRO_TEXT_REVEAL_MS = 200
 const INTRO_CHAR_FADE_MS = 400
+
+/** Duration of a selection-refusal banner, including a revision becoming unavailable during a pick. */
+const REFUSAL_HOLD_MS = 8000
 
 /**
  * Per-character start offset for the introduce reveal.
@@ -63,18 +75,66 @@ export type AgentPresetSeatProps =
   & PropsLocale<'settings.agentPreset'>
   & InjectFace<AgentPresetSeatInjected>
 
+/** The toast of one refused selection, acknowledging it once it has been shown. */
+function RefusalToast({ error, t, dismiss }: {
+  readonly error: Exclude<AgentPresetSeatState['error'], string | null>
+  readonly t: AgentPresetSeatProps['t']
+  readonly dismiss: (error: AgentPresetSeatState['error']) => void
+}) {
+  const done = useCallback((): void => { dismiss(error) }, [dismiss, error])
+  return (
+    <Toast
+      text={t('switchRefused', { name: presetDisplayText(error.preset, t).name, reason: error.reason })}
+      icon={<IconWarningOutlineRegular />}
+      holdMs={REFUSAL_HOLD_MS}
+      // The composer card, which is the content column this chip sits
+      // above rather than inside — hence a page query, not `closest`.
+      // Absent, the banner centers on the window, which is off-center
+      // whenever the sidebar is open.
+      anchor={document.querySelector<HTMLElement>('[data-composer-card]')}
+      onDone={done}
+    />
+  )
+}
+
 /**
  * Render the new-session agent-preset chip.
  * @param props - composed slot props.
- * @returns the chip, or null when the deployment composes no presets.
+ * @returns The chip and any pending selection refusal, or null outside the main view.
  */
-export function AgentPresetSeat({ load, select, introduced, useAgentPresetSeat, t }: AgentPresetSeatProps) {
+export function AgentPresetSeat({
+  sessionId, useSessionRetainInfo, load, select, dismissRefusal, introduced, useAgentPresetSeat, useDeveloperTools, useMediaQuery, t,
+}: AgentPresetSeatProps) {
+  const developerTools = useDeveloperTools(value => value)
   const state = useAgentPresetSeat(snapshot => snapshot)
+  const main = useSessionRetainInfo(info => sessionId === undefined
+    || (info?.retainedBy.mainView ?? 0) > 0)
+  const reducedMotion = useMediaQuery('(prefers-reduced-motion: reduce)')
   const [open, setOpen] = useState(false)
+  // The seq keys the banner, so picking the same broken preset twice replays
+  // it rather than leaving the first one silently in place.
+  const toastSeq = useRef(0)
+  const [toast, setToast] = useState<{ seq: number; error: Exclude<AgentPresetSeatState['error'], string | null> } | null>(null)
+
+  useEffect(() => {
+    if (state.error !== null && typeof state.error === 'object') {
+      toastSeq.current += 1
+      setToast({ seq: toastSeq.current, error: state.error })
+    } else setToast(null)
+  }, [state.error])
 
   useEffect(() => {
     void load()
   }, [load])
+
+  const options = useMemo(
+    () => state.options.filter(option => developerTools || !requiresCodingTools(option)),
+    [state.options, developerTools],
+  )
+
+  useEffect(() => {
+    setOpen(false)
+  }, [developerTools, options.length])
 
   const chosen = state.options.find(option => option.id === state.current)
   const chosenText = chosen === undefined ? undefined : presetDisplayText(chosen, t)
@@ -89,7 +149,7 @@ export function AgentPresetSeat({ load, select, introduced, useAgentPresetSeat, 
   useEffect(() => {
     if (!state.introduce || !ready) return
     const characters = Array.from(label)
-    if (characters.length === 0 || window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    if (characters.length === 0 || reducedMotion) {
       introduced()
       return
     }
@@ -101,9 +161,14 @@ export function AgentPresetSeat({ load, select, introduced, useAgentPresetSeat, 
     return () => { window.clearTimeout(done) }
   }, [state.introduce, ready, label, introduced])
 
-  // Nothing to choose between: the deployment composes no presets and every
-  // session shares the host composition.
-  if (!ready) return null
+  const closeMenu = useCallback((): void => { setOpen(false) }, [])
+  const selectPreset = useCallback((id: string): void => {
+    setOpen(false)
+    void select(id)
+  }, [select])
+
+  // A refused initial composition still needs its Toast when there is no chip to show.
+  if (!main) return null
 
   // One wrapper span: the chip is a flex row with a gap, so loose character
   // spans would each pick up the gap between them.
@@ -126,45 +191,48 @@ export function AgentPresetSeat({ load, select, introduced, useAgentPresetSeat, 
     : label
 
   return (
-    <Menu
-      open={open}
-      onClose={() => { setOpen(false) }}
-      items={state.options.map((option) => {
-        const text = presetDisplayText(option, t)
-        return {
-          id: option.id,
-          // Name and description together: the id alone never says what a
-          // preset does, which is why the roster carries display copy.
-          label: (
-            <span className={css.item}>
-              <span className={css.itemName}>{text.name}</span>
-              <span className={css.itemDesc}>{text.description ?? t('noDescription')}</span>
-            </span>
-          ),
-        }
-      })}
-      selectedId={state.current}
-      onSelect={(id) => {
-        setOpen(false)
-        void select(id)
-      }}
-      align="start"
-      portal
-      anchor={(
-        <button
-          type="button"
-          className={css.seat}
-          aria-haspopup="menu"
-          aria-expanded={open}
-          title={state.error ?? t('seatHint')}
-          disabled={state.busy}
-          onClick={() => { setOpen(value => !value) }}
-        >
-          <IconAgentPresetOutline16 className={introducing ? `${css.seatIcon} ${css.introIcon}` : css.seatIcon} />
-          {shownLabel}
-          <IconChevronDownOutline14 className={css.chevron} />
-        </button>
+    <>
+      {ready && <Menu
+        open={open && options.length > 0}
+        onClose={closeMenu}
+        items={options.map((option) => {
+          const text = presetDisplayText(option, t)
+          return {
+            id: option.id,
+            // Name and description together: the id alone never says what a
+            // preset does, which is why the roster carries display copy.
+            label: (
+              <span className={css.item}>
+                <span className={css.itemName}>{text.name}</span>
+                <span className={css.itemDesc}>{text.description ?? t('noDescription')}</span>
+              </span>
+            ),
+          }
+        })}
+        selectedId={state.current}
+        onSelect={selectPreset}
+        align="start"
+        portal
+        className={css.menuAnchor}
+        anchor={(
+          <button
+            type="button"
+            className={css.seat}
+            aria-haspopup="menu"
+            aria-expanded={open && options.length > 0}
+            title={(typeof state.error === 'object' ? state.error?.reason : state.error) ?? t('seatHint')}
+            disabled={state.busy || options.length === 0}
+            onClick={() => { setOpen(value => !value) }}
+          >
+            <IconAgentPresetOutlineRegular className={introducing ? `${css.seatIcon} ${css.introIcon}` : css.seatIcon} />
+            <span className={css.seatLabel}>{shownLabel}</span>
+            <IconChevronDownOutlineRegular className={css.chevron} />
+          </button>
+        )}
+      />}
+      {toast !== null && (
+        <RefusalToast key={toast.seq} error={toast.error} t={t} dismiss={dismissRefusal} />
       )}
-    />
+    </>
   )
 }

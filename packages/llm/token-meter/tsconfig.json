@@ -21,7 +21,13 @@
       "path": "../../llm/llm"
     },
     {
+      "path": "../../llm/llm-retry"
+    },
+    {
       "path": "../../core/session"
+    },
+    {
+      "path": "../../core/session-store"
     },
     {
       "path": "../../compaction/compaction"
@@ -30,7 +36,7 @@
       "path": "../../session/session-projection"
     },
     {
-      "path": "../../runtime-diagnostics/invariants"
+      "path": "../../compaction/compaction-image-offload"
     }
   ]
 }
